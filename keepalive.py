@@ -17,6 +17,13 @@ PROJECTS_FILE = ROOT / "projects.json"
 NAVIGATION_TIMEOUT_MS = 60_000
 WAKE_TIMEOUT_SECONDS = 90
 MAX_RETRIES = 2
+UNAVAILABLE_MARKERS = (
+    "application error",
+    "404 not found",
+    "page not found",
+    "temporarily unavailable",
+    "failed to load",
+)
 
 
 def _body_text(page: Page) -> str:
@@ -31,11 +38,18 @@ def _is_sleeping(page: Page, project_type: str) -> bool:
     if project_type == "streamlit":
         return (
             "this app has gone to sleep" in text
+            or "this app has gone to sleep due to inactivity" in text
             or "this app is sleeping" in text
             or "app is sleeping" in text
+            or "app is asleep" in text
             or "get this app back up" in text
         )
-    return "sleeping" in text or "space is sleeping" in text
+    return "sleeping" in text or "space is sleeping" in text or "space is asleep" in text
+
+
+def _page_has_error(page: Page) -> bool:
+    text = _body_text(page)
+    return any(marker in text for marker in UNAVAILABLE_MARKERS)
 
 
 def _click_wake_control(page: Page, project_type: str) -> bool:
@@ -83,6 +97,19 @@ def _wait_until_awake(page: Page, project_type: str) -> None:
     raise RuntimeError(f"the {project_type} app still shows a sleeping state after 90 seconds")
 
 
+def _wait_until_streamlit_ready(page: Page) -> None:
+    deadline = time.monotonic() + WAKE_TIMEOUT_SECONDS
+    while time.monotonic() < deadline:
+        if _page_has_error(page):
+            raise RuntimeError("the Streamlit URL returned an error page")
+        if not _is_sleeping(page, "streamlit"):
+            app_container = page.locator('[data-testid="stAppViewContainer"]')
+            if app_container.count() > 0 and app_container.first.is_visible():
+                return
+        page.wait_for_timeout(2_000)
+    raise RuntimeError("Streamlit app content did not finish loading within 90 seconds")
+
+
 def _check_project(page: Page, project: dict[str, str]) -> None:
     project_type = project["type"]
     page.goto(project["url"], wait_until="load", timeout=NAVIGATION_TIMEOUT_MS)
@@ -90,13 +117,14 @@ def _check_project(page: Page, project: dict[str, str]) -> None:
     if project_type == "streamlit":
         if _is_sleeping(page, project_type) and not _click_wake_control(page, project_type):
             raise RuntimeError("sleeping message found, but no wake-up button was available")
-        if _is_sleeping(page, project_type):
-            _wait_until_awake(page, project_type)
+        _wait_until_streamlit_ready(page)
     else:
         if _is_sleeping(page, project_type) or _has_wake_control(page, project_type):
             if not _click_wake_control(page, project_type):
                 raise RuntimeError("a sleeping/restart state was found, but no restart button was available")
             _wait_until_awake(page, project_type)
+        if _page_has_error(page):
+            raise RuntimeError("the Hugging Face URL returned an error page")
 
 
 def _load_projects() -> list[dict[str, str]]:
