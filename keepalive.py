@@ -15,8 +15,19 @@ from playwright.sync_api import Page, TimeoutError as PlaywrightTimeoutError, sy
 ROOT = Path(__file__).resolve().parent
 PROJECTS_FILE = ROOT / "projects.json"
 NAVIGATION_TIMEOUT_MS = 60_000
+LOAD_STATE_TIMEOUT_MS = 15_000
 WAKE_TIMEOUT_SECONDS = 90
+WAKE_BUTTON_GRACE_SECONDS = 15
+WAKE_CLICK_COOLDOWN_SECONDS = 15
 MAX_RETRIES = 2
+STREAMLIT_WAKE_PATTERNS = re.compile(
+    r"yes,?\s*get this app back up!?|get this app back up|wake up|restart|relaunch",
+    re.IGNORECASE,
+)
+HF_WAKE_PATTERNS = re.compile(
+    r"restart this space|wake up|relaunch|^\s*restart\s*$",
+    re.IGNORECASE,
+)
 UNAVAILABLE_MARKERS = (
     "application error",
     "404 not found",
@@ -26,105 +37,139 @@ UNAVAILABLE_MARKERS = (
 )
 
 
-def _body_text(page: Page) -> str:
+def _body_text(target: Any) -> str:
     try:
-        return page.locator("body").inner_text(timeout=5_000).lower()
-    except PlaywrightTimeoutError:
+        return target.locator("body").inner_text(timeout=5_000).lower()
+    except Exception:
         return ""
 
 
 def _is_sleeping(page: Page, project_type: str) -> bool:
-    text = _body_text(page)
+    text = _body_text(page.main_frame)
     if project_type == "streamlit":
-        return (
-            "this app has gone to sleep" in text
-            or "this app has gone to sleep due to inactivity" in text
-            or "this app is sleeping" in text
-            or "app is sleeping" in text
-            or "app is asleep" in text
-            or "get this app back up" in text
+        return any(
+            marker in text
+            for marker in (
+                "this app has gone to sleep",
+                "this app is sleeping",
+                "app is sleeping",
+                "app is asleep",
+                "get this app back up",
+            )
         )
-    return "sleeping" in text or "space is sleeping" in text or "space is asleep" in text
+    return (
+        "space is sleeping" in text
+        or "space is asleep" in text
+        or "sleeping due to inactivity" in text
+        or bool(re.search(r"\bsleeping\b", text))
+    )
 
 
 def _page_has_error(page: Page) -> bool:
-    text = _body_text(page)
+    text = _body_text(page.main_frame)
     return any(marker in text for marker in UNAVAILABLE_MARKERS)
 
 
+def _has_streamlit_app(page: Page) -> bool:
+    # Streamlit Community Cloud renders the running app inside a child iframe.
+    for frame in page.frames:
+        try:
+            app_container = frame.locator('[data-testid="stAppViewContainer"]')
+            if app_container.count() > 0 and app_container.first.is_visible():
+                return True
+        except Exception:
+            continue
+    return False
+
+
 def _click_wake_control(page: Page, project_type: str) -> bool:
-    patterns = (
-        r"yes,?\s*get this app back up!|get this app back up|wake up|restart|relaunch"
-        if project_type == "streamlit"
-        else r"restart|relaunch|wake up|start"
-    )
-    buttons = page.get_by_role("button")
-    count = buttons.count()
-
-    for index in range(count):
-        button = buttons.nth(index)
+    pattern = STREAMLIT_WAKE_PATTERNS if project_type == "streamlit" else HF_WAKE_PATTERNS
+    for frame in page.frames:
         try:
-            label = button.inner_text(timeout=2_000)
-            if re.search(patterns, label, re.IGNORECASE):
-                button.click(timeout=10_000)
-                return True
+            buttons = frame.get_by_role("button")
+            count = buttons.count()
         except Exception:
             continue
+        for index in range(count):
+            button = buttons.nth(index)
+            try:
+                if not button.is_visible():
+                    continue
+                label = button.inner_text(timeout=2_000)
+                if pattern.search(label):
+                    button.click(timeout=10_000)
+                    return True
+            except Exception:
+                continue
     return False
 
 
-def _has_wake_control(page: Page, project_type: str) -> bool:
-    patterns = (
-        r"yes,?\s*get this app back up!|get this app back up|wake up|restart|relaunch"
-        if project_type == "streamlit"
-        else r"restart|relaunch|wake up|start"
-    )
-    for index in range(page.get_by_role("button").count()):
-        try:
-            if re.search(patterns, page.get_by_role("button").nth(index).inner_text(timeout=2_000), re.IGNORECASE):
-                return True
-        except Exception:
-            continue
-    return False
-
-
-def _wait_until_awake(page: Page, project_type: str) -> None:
+def _wait_for_streamlit(page: Page) -> None:
     deadline = time.monotonic() + WAKE_TIMEOUT_SECONDS
+    sleeping_since: float | None = None
+    last_click_at: float | None = None
+
     while time.monotonic() < deadline:
-        if not _is_sleeping(page, project_type):
+        if _has_streamlit_app(page):
             return
-        page.wait_for_timeout(2_000)
-    raise RuntimeError(f"the {project_type} app still shows a sleeping state after 90 seconds")
-
-
-def _wait_until_streamlit_ready(page: Page) -> None:
-    deadline = time.monotonic() + WAKE_TIMEOUT_SECONDS
-    while time.monotonic() < deadline:
         if _page_has_error(page):
             raise RuntimeError("the Streamlit URL returned an error page")
-        if not _is_sleeping(page, "streamlit"):
-            app_container = page.locator('[data-testid="stAppViewContainer"]')
-            if app_container.count() > 0 and app_container.first.is_visible():
-                return
+
+        now = time.monotonic()
+        if _is_sleeping(page, "streamlit"):
+            if sleeping_since is None:
+                sleeping_since = now
+            if last_click_at is None or (now - last_click_at >= WAKE_CLICK_COOLDOWN_SECONDS):
+                if _click_wake_control(page, "streamlit"):
+                    last_click_at = now
+                elif last_click_at is None and (now - sleeping_since >= WAKE_BUTTON_GRACE_SECONDS):
+                    raise RuntimeError("sleeping message found, but no wake-up button was available")
+
         page.wait_for_timeout(2_000)
-    raise RuntimeError("Streamlit app content did not finish loading within 90 seconds")
+
+    raise RuntimeError(f"Streamlit app content did not finish loading within {WAKE_TIMEOUT_SECONDS} seconds")
+
+
+def _wait_for_huggingface(page: Page) -> None:
+    deadline = time.monotonic() + WAKE_TIMEOUT_SECONDS
+    last_click_at: float | None = None
+
+    while time.monotonic() < deadline:
+        if _page_has_error(page):
+            raise RuntimeError("the Hugging Face URL returned an error page")
+
+        if not _body_text(page.main_frame):
+            page.wait_for_timeout(2_000)
+            continue
+
+        now = time.monotonic()
+        if _is_sleeping(page, "huggingface"):
+            if last_click_at is None or (now - last_click_at >= WAKE_CLICK_COOLDOWN_SECONDS):
+                if _click_wake_control(page, "huggingface"):
+                    last_click_at = now
+            page.wait_for_timeout(2_000)
+            continue
+
+        return
+
+    raise RuntimeError(f"the huggingface app still shows a sleeping state after {WAKE_TIMEOUT_SECONDS} seconds")
 
 
 def _check_project(page: Page, project: dict[str, str]) -> None:
     project_type = project["type"]
-    page.goto(project["url"], wait_until="load", timeout=NAVIGATION_TIMEOUT_MS)
+    response = page.goto(project["url"], wait_until="domcontentloaded", timeout=NAVIGATION_TIMEOUT_MS)
+    if response is not None and response.status in {404, 410}:
+        raise RuntimeError(f"HTTP {response.status} returned by {project['url']}")
+
+    try:
+        page.wait_for_load_state("load", timeout=LOAD_STATE_TIMEOUT_MS)
+    except PlaywrightTimeoutError:
+        pass
 
     if project_type == "streamlit":
-        if _is_sleeping(page, project_type) and not _click_wake_control(page, project_type):
-            raise RuntimeError("sleeping message found, but no wake-up button was available")
-        _wait_until_streamlit_ready(page)
+        _wait_for_streamlit(page)
     else:
-        if _is_sleeping(page, project_type) or _has_wake_control(page, project_type):
-            if not _click_wake_control(page, project_type):
-                raise RuntimeError("a sleeping/restart state was found, but no restart button was available")
-            _wait_until_awake(page, project_type)
-        if _page_has_error(page):
-            raise RuntimeError("the Hugging Face URL returned an error page")
+        _wait_for_huggingface(page)
 
 
 def _load_projects() -> list[dict[str, str]]:
